@@ -35,3 +35,7 @@ demo.env
 # Generated F9T Base Sepolia deployment manifest (public addresses; evidence lives in docs/reports)
 base-sepolia.env
 frontend/public/standby-demo.json
+
+# GPU Overflow demo
+demo/gpu-overflow/node_modules/
+demo/gpu-overflow/runs/
