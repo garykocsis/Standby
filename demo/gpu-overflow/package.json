@@ -1,0 +1,23 @@
+{
+  "name": "standby-gpu-overflow-demo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Headless GPU Overflow funding comparison: spot versus Standby, on local Anvil.",
+  "scripts": {
+    "spot": "node src/cli.ts spot",
+    "standby": "node src/cli.ts standby",
+    "compare": "node src/cli.ts compare",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "viem": "2.56.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": "^22.18.0"
+  }
+}
