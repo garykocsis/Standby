@@ -183,6 +183,63 @@ function assertStartState(start: StartState) {
 }
 
 /*//////////////////////////////////////////////////////////////
+                   SHARED FIXTURE SETUP AND ADMISSION
+//////////////////////////////////////////////////////////////*/
+
+/**
+ * Deploys and bootstraps the GPU fixture on `rpcUrl`, mines the pre-admission block and checks the starting state
+ * against the frozen fixture. Shared by the funding runs and the quiet-night run.
+ */
+export async function prepareFixture(rpcUrl: string) {
+  const addresses = deployAndBootstrap(rpcUrl);
+  const ctx = makeContext(rpcUrl, addresses);
+
+  await mineAt(ctx, CLOCK.preAdmission);
+
+  const start = await readStartState(ctx);
+  assertStartState(start);
+  assert.equal(
+    start.supportingCapacity,
+    FROZEN.initialSupportingCapacity,
+    "initial Supporting Capacity matches the frozen fixture value",
+  );
+
+  return { ctx, start };
+}
+
+/**
+ * The afternoon admission: the establishment authority admits the 10,000 MockUSDC commitment for treasury (both
+ * beneficiary and exercise authority) over the [00:00, 01:00) UTC window, in a block mined at 20:10 UTC. Asserts the
+ * receipt, the admitted record and the resulting aggregate obligation.
+ */
+export async function admitCommitment(ctx: Ctx) {
+  const admit = await sendAt(ctx, CLOCK.admit, () =>
+    ctx.wallet.writeContract({
+      account: ACCOUNTS.establishmentAuthority,
+      chain: foundry,
+      address: ctx.addresses.hook,
+      abi: ABIS.hook,
+      functionName: "establishCommitment",
+      args: [ACCOUNTS.treasury, ACCOUNTS.treasury, TOP_UP, CLOCK.windowOpen, CLOCK.windowClose],
+      gas: 15_000_000n,
+    }),
+  );
+  assert.equal(admit.status, "success", "admission succeeded");
+
+  const record = await hookRead<Commitment>(ctx, "commitment", [COMMITMENT_ID]);
+  const obligation = await hookRead<bigint>(ctx, "aggregateObligation");
+  assert.equal(record.beneficiary, ACCOUNTS.treasury);
+  assert.equal(record.exerciseAuthority, ACCOUNTS.treasury);
+  assert.equal(record.originalEntitlement, TOP_UP);
+  assert.equal(record.remainingEntitlement, TOP_UP);
+  assert.equal(record.exercisableFrom, CLOCK.windowOpen);
+  assert.equal(record.validUntil, CLOCK.windowClose);
+  assert.equal(obligation, TOP_UP, "admission creates the 10,000 MockUSDC obligation");
+
+  return { admit, commitmentId: COMMITMENT_ID, record, obligation };
+}
+
+/*//////////////////////////////////////////////////////////////
                               RUN
 //////////////////////////////////////////////////////////////*/
 
@@ -201,18 +258,8 @@ export async function runMode(mode: Mode, options: RunOptions) {
     say(`[${mode}] ${options.rpcUrl ? "caller-owned" : "fresh"} Anvil on ${anvil.rpcUrl}, genesis ${iso(CLOCK.genesis)}`);
     say(`[${mode}] deploying with script/DeployDemoEnvironment.s.sol and bootstrapping script/gpu/BootstrapGpuOverflow.s.sol`);
 
-    const addresses = deployAndBootstrap(anvil.rpcUrl);
-    const ctx = makeContext(anvil.rpcUrl, addresses);
-
-    await mineAt(ctx, CLOCK.preAdmission);
-
-    const start = await readStartState(ctx);
-    assertStartState(start);
-    assert.equal(
-      start.supportingCapacity,
-      FROZEN.initialSupportingCapacity,
-      "initial Supporting Capacity matches the frozen fixture value",
-    );
+    const { ctx, start } = await prepareFixture(anvil.rpcUrl);
+    const { addresses } = ctx;
 
     const key: PoolKey = start.service.poolKey;
     const poolId = start.poolId;
@@ -231,29 +278,8 @@ export async function runMode(mode: Mode, options: RunOptions) {
 
     /* ---------------- Admission (20:10) ---------------- */
     if (mode === "standby") {
-      const admit = await sendAt(ctx, CLOCK.admit, () =>
-        ctx.wallet.writeContract({
-          account: ACCOUNTS.establishmentAuthority,
-          chain: foundry,
-          address: addresses.hook,
-          abi: ABIS.hook,
-          functionName: "establishCommitment",
-          args: [ACCOUNTS.treasury, ACCOUNTS.treasury, TOP_UP, CLOCK.windowOpen, CLOCK.windowClose],
-          gas: 15_000_000n,
-        }),
-      );
-      assert.equal(admit.status, "success", "admission succeeded");
+      const { admit, record, obligation } = await admitCommitment(ctx);
       broadcasts.admission = admit;
-
-      const record = await hookRead<Commitment>(ctx, "commitment", [COMMITMENT_ID]);
-      const obligation = await hookRead<bigint>(ctx, "aggregateObligation");
-      assert.equal(record.beneficiary, ACCOUNTS.treasury);
-      assert.equal(record.exerciseAuthority, ACCOUNTS.treasury);
-      assert.equal(record.originalEntitlement, TOP_UP);
-      assert.equal(record.remainingEntitlement, TOP_UP);
-      assert.equal(record.exercisableFrom, CLOCK.windowOpen);
-      assert.equal(record.validUntil, CLOCK.windowClose);
-      assert.equal(obligation, TOP_UP, "admission creates the 10,000 MockUSDC obligation");
 
       evidence.admission = { tx: admit.hash, blockTimestamp: admit.blockTimestamp, commitment: record, obligation };
       say(`[standby] admitted commitment ${COMMITMENT_ID} at ${iso(admit.blockTimestamp)} tx ${admit.hash}: O=${fmt(obligation)}`);

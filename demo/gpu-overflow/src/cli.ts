@@ -2,6 +2,7 @@
 //
 //   node src/cli.ts spot|standby|compare|calibrate [--port 8545] [--credit-delay-ms 3000]
 //   node src/cli.ts decide [overflow|lighter|exact-deadline|unavailable]
+//   node src/cli.ts quiet-night [--port 8545]
 //   node src/cli.ts settle-case [before-broadcast|after-broadcast|intent-mismatch|nonce-conflict|all] [--port 8545]
 //   node src/cli.ts settle --rpc <url> --state <dir> [--crash-at before-broadcast|after-broadcast]
 //                          [--vendor-intent wrong-recipient] [--mismatched-credit-first] [--replay-credit]
@@ -24,6 +25,7 @@ import { CASES, chainEvidenceSinceFunding, freshStateDir, runCase, stateDirFor, 
 import { EVENING_CHECKPOINT, JOB, TOP_UP, WORKLOAD_CASES, type WorkloadCase } from "./fixture.ts";
 import { dispatchCount } from "./jobstore.ts";
 import { decideCheckpoint, describeDecision, iso } from "./operations.ts";
+import { runQuietNight } from "./quiet.ts";
 import { runMode, type FundingOutcome, type Mode } from "./run.ts";
 import { settle, writeFundedCheckpoint, type CrashPoint } from "./settlement.ts";
 import type { IntentVariant } from "./vendor.ts";
@@ -277,10 +279,13 @@ async function main() {
     await compare(true);
   } else if (command === "calibrate") {
     await compare(false);
+  } else if (command === "quiet-night") {
+    await runQuietNight({ port, log: say });
   } else {
     console.error(
       "usage: node src/cli.ts spot|standby|compare|calibrate [--port 8545] [--credit-delay-ms 3000]\n" +
         "       node src/cli.ts decide [overflow|lighter|exact-deadline|unavailable]\n" +
+        "       node src/cli.ts quiet-night [--port 8545]\n" +
         `       node src/cli.ts settle-case [${CASES.join("|")}|all] [--port 8545]\n` +
         "       node src/cli.ts settle --rpc <url> --state <dir> [--crash-at before-broadcast|after-broadcast] [--vendor-intent wrong-recipient] [--mismatched-credit-first] [--replay-credit] [--credit-delay-ms 3000]",
     );

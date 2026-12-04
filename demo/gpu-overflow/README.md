@@ -1,4 +1,4 @@
-# GPU Overflow — headless funding comparison, vendor settlement and credit-gated dispatch
+# GPU Overflow — headless funding comparison, vendor settlement, credit-gated dispatch and quiet-night expiry
 
 Two reproducible CLI runs on local Anvil with the real Uniswap v4 `PoolManager`:
 
@@ -15,7 +15,7 @@ Spot never enters settlement. Standby goes through:
 
 `Standby fulfilled → vendor transfer confirmed → waiting for credit → matching simulated credit received → batch dispatched`
 
-The on-chain quiet-night expiry is a later stretch item.
+Session 04 adds the on-chain quiet-night expiry (R7): `node src/cli.ts quiet-night`. See [Quiet night](#quiet-night-r7).
 
 ## Operations decision (R3)
 
@@ -181,6 +181,60 @@ State is written under `runs/state/<scope>/<mode-or-case>/`, which is recreated 
 branch of reconciliation is implemented but no case exercises it, because Anvil automines every submitted
 transaction.
 
+## Quiet night (R7)
+
+`node src/cli.ts quiet-night` shows the other branch of the night: the lighter workload stays internal and the
+unused commitment expires on chain. It runs on its own fresh Anvil, with the same deployment, GPU bootstrap,
+admission terms and fixture clock as the funding runs, and makes no market trades. The fixture setup and the
+admission are the same code the `standby` run uses (`prepareFixture` and `admitCommitment` in `src/run.ts`).
+
+1. **Admit, 20:10 UTC (3:10 p.m. ET).** The one workflow transaction. The run asserts a successful receipt mined at
+   20:10. Treasury is both beneficiary and exercise authority. Original and remaining entitlement, the commitment
+   obligation and the aggregate obligation are each 10,000 MockUSDC. The run records treasury MockUSTB and MockUSDC
+   and the vendor's MockUSDC as the post-admission baseline.
+2. **Decide, 00:10 UTC (7:10 p.m. ET).** An empty block at the checkpoint. The operations decision runs on the
+   `lighter` workload: 605,000 image-equivalents finish internally at 10:15 UTC (5:15 a.m. ET), ahead of the 11:00
+   UTC (6:00 a.m. ET) deadline. The result is `STAY-INTERNAL` with no request, so treasury, funding and settlement
+   are never entered. Both obligation reads are still 10,000.
+3. **Expire, 01:00 UTC (8:00 p.m. ET).** An empty block mined at exactly the record's `validUntil`. A **diagnostic
+   simulation**, labeled as such and separate from workflow activity, runs an `eth_call` pinned to that block. It
+   calls the configured ExerciseRouter from treasury with the commitment ID, the full 10,000 quantity and the
+   approved 10,250 MockUSTB cap. The revert decodes with the hook ABI to
+   `StandbyHook__CommitmentNotValid(1, validUntil, validUntil)`: validity is half-open, so `validUntil` itself is
+   already invalid.
+4. **Release, same block.** `commitmentObligation(1)` and `aggregateObligation()` both read 0. Remaining
+   entitlement is still 10,000: unfulfilled, retained, no longer exercisable. Treasury and vendor balances equal the
+   baseline. Inactivity is counted, not assumed. The run reads every block after fixture setup through the expiry
+   block. It finds exactly one transaction, the admission, and from those blocks and the MockUSDC `Transfer` logs it
+   counts zero funding acquisitions, zero exercise transactions, zero treasury transactions, zero delivered MockUSDC
+   and zero vendor payments. The run's job state has no funded checkpoint and zero dispatches. No finalization
+   transaction is needed: expiry is time passing.
+
+Expected output (abridged; hashes vary by run, block numbers by deployment batching):
+
+```text
+[quiet] 1. ADMIT   2026-12-03T20:10:00Z (3:10 PM ET) block 23 tx 0x7d4e… (success)
+[quiet]    commitment 1: beneficiary = exercise authority = treasury 0x976EA74026E726554dB657fA54763abd0C3a0aa9
+[quiet]    window [2026-12-04T00:00:00Z (7:00 PM ET), 2026-12-04T01:00:00Z (8:00 PM ET))
+[quiet]    entitlement original 10000000000 (10,000.000000) remaining 10000000000 (10,000.000000); O(commitment) 10000000000 (10,000.000000) O(aggregate) 10000000000 (10,000.000000)
+[quiet] 2. DECIDE  2026-12-04T00:10:00Z (7:10 PM ET) block 24 (empty; operations decision, lighter workload, no signing key)
+[quiet]    internal completion   2026-12-04T10:15:00Z  (10h05m internal-only)
+[quiet]    delivery deadline     2026-12-04T11:00:00Z
+[quiet]    decision              STAY-INTERNAL: …
+[quiet]    O(commitment) 10000000000 (10,000.000000) O(aggregate) 10000000000 (10,000.000000); no request, so treasury, funding and settlement are not entered
+[quiet] 3. EXPIRY  2026-12-04T01:00:00Z (8:00 PM ET) block 25 (empty; timestamp == validUntil 1796346000)
+[quiet]    DIAGNOSTIC SIMULATION (eth_call at block 25; not workflow activity): treasury -> ExerciseRouter.exercise(1, 10000000000, 10250000000)
+[quiet]    reverted: StandbyHook__CommitmentNotValid(1, 1796346000, 1796346000)
+[quiet] 4. RELEASE at block 25: O(commitment) 10000000000 (10,000.000000) -> 0 (0.000000); O(aggregate) 10000000000 (10,000.000000) -> 0 (0.000000)
+[quiet]    remaining entitlement 10000000000 (10,000.000000) (unfulfilled, retained; no longer exercisable)
+[quiet]    CHAIN blocks 23..25: 1 tx (admission 0x7d4e…); funding acquisitions 0, exercise txs 0, treasury txs 0, delivered 0, vendor payments 0
+[quiet]    SIMULATED ledger: funded checkpoint absent, dispatches 0
+[quiet] QUIET NIGHT PASS: the unused commitment expired at 2026-12-04T01:00:00Z (8:00 PM ET) with no transaction; backing obligation released
+```
+
+Evidence goes to `runs/quiet-night.json` (gitignored). Job state goes to `runs/state/quiet-night/`. Pass `--port`
+to use a port other than 8545.
+
 ## Prerequisites
 
 | Tool | Version |
@@ -220,7 +274,8 @@ Evidence for each run is written to `demo/gpu-overflow/runs/<mode>.json`, and jo
 - `src/vendor.ts`: vendor simulator: presented intent and credit acknowledgments (simulated).
 - `src/cases.ts`: settlement acceptance harness and the chain evidence it reports.
 - `src/chain.ts`: Anvil lifecycle, forge invocation, authoritative reads, clock control, revert decoding.
-- `src/run.ts`: the two runs and their assertions.
+- `src/run.ts`: the two runs and their assertions, plus the shared fixture setup and admission.
+- `src/quiet.ts`: the quiet-night expiry run (R7).
 - `src/cli.ts`: entry point.
 - `../../script/gpu/`: the GPU fixture bootstrap, built on the existing `script/DeployDemoEnvironment.s.sol` and
   the `script/BootstrapStandby.s.sol` pattern.

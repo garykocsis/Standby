@@ -294,13 +294,17 @@ export async function sendAt(ctx: Ctx, timestamp: bigint, send: () => Promise<He
   };
 }
 
-/** The `block.timestamp` an `eth_call` simulation actually observes, read with a timestamp-returning probe. */
-export async function simulationTimestamp(ctx: Ctx): Promise<bigint> {
+/**
+ * The `block.timestamp` an `eth_call` simulation actually observes, read with a timestamp-returning probe. Pass
+ * `blockNumber` to probe a simulation pinned to that block; omitted, the probe runs against the node's default.
+ */
+export async function simulationTimestamp(ctx: Ctx, blockNumber?: bigint): Promise<bigint> {
   const probe = "0x00000000000000000000000000000000000071ed" as Address;
   // TIMESTAMP; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
   const result = await ctx.pub.call({
     to: probe,
     stateOverride: [{ address: probe, code: "0x4260005260206000f3" }],
+    ...(blockNumber === undefined ? {} : { blockNumber }),
   });
   return BigInt(result.data ?? "0x0");
 }
@@ -344,10 +348,13 @@ function revertDataOf(error: unknown): Hex | undefined {
   return undefined;
 }
 
-/** An `eth_call` from `from`. Simulation only: nothing is mined and no state changes. */
-export async function simulate(ctx: Ctx, from: Address, to: Address, data: Hex): Promise<Simulation> {
+/**
+ * An `eth_call` from `from`. Simulation only: nothing is mined and no state changes. Pass `blockNumber` to pin the
+ * call to that block's state and timestamp.
+ */
+export async function simulate(ctx: Ctx, from: Address, to: Address, data: Hex, blockNumber?: bigint): Promise<Simulation> {
   try {
-    const result = await ctx.pub.call({ account: from, to, data, gas: GAS });
+    const result = await ctx.pub.call({ account: from, to, data, gas: GAS, ...(blockNumber === undefined ? {} : { blockNumber }) });
     return { ok: true, data: result.data ?? "0x" };
   } catch (error) {
     return { ok: false, data: revertDataOf(error), message: (error as Error).message.split("\n")[0] };
