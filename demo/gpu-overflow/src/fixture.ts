@@ -19,6 +19,13 @@ export const CLOCK = {
   windowOpen: utc("2026-12-04T00:00:00Z"),
   checkpoint: utc("2026-12-04T00:10:00Z"),
   windowClose: utc("2026-12-04T01:00:00Z"),
+  /** Vendor payment block (fixture clock), one minute after the exercise at the checkpoint. */
+  vendorPayment: utc("2026-12-04T00:11:00Z"),
+  /**
+   * Simulated vendor credit acknowledgment and dispatch (scenario time; nothing is mined). The checkpoint plus the
+   * overflow option's 5-minute crediting allowance.
+   */
+  creditAck: utc("2026-12-04T00:15:00Z"),
   /** Image delivery deadline (6:00 a.m. ET). Completion exactly at the deadline is on time. */
   deliveryDeadline: utc("2026-12-04T11:00:00Z"),
 } as const;
@@ -202,6 +209,14 @@ export const ACCOUNTS = {
   marketTrader: "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
   treasury: "0x976EA74026E726554dB657fA54763abd0C3a0aa9",
 } as const;
+
+/**
+ * Anvil's public default test mnemonic and the treasury's HD index (m/44'/60'/0'/0/6). The settlement executor derives
+ * the treasury's local signer from these and checks the derived address against the approved treasury. Test-only
+ * material: the derived key is never written to a job record or printed.
+ */
+export const ANVIL_TEST_MNEMONIC = "test test test test test test test test test test test junk";
+export const TREASURY_HD_INDEX = 6;
 
 export const LP_TICK_LOWER = -300;
 export const LP_TICK_UPPER = 300;

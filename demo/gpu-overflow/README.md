@@ -1,4 +1,4 @@
-# GPU Overflow — headless funding comparison
+# GPU Overflow — headless funding comparison, vendor settlement and credit-gated dispatch
 
 Two reproducible CLI runs on local Anvil with the real Uniswap v4 `PoolManager`:
 
@@ -8,10 +8,14 @@ Two reproducible CLI runs on local Anvil with the real Uniswap v4 `PoolManager`:
   for exactly 10,000 MockUSDC within an approved MockUSTB input cap.
 
 Session 01 built the funding comparison (R1, R2 and the headless funding paths of R4). Session 02 connects it to
-the operations decision (R3), treasury policy, and the focused over-cap check (R4). Each run prints three stages
-in order: the **operations decision** at 00:10 UTC, then the **treasury policy** checks, then the **funding
-result**. Vendor payment, restart recovery, the simulated credit gate and dispatch are Session 03. The on-chain
-quiet-night expiry is a later stretch item.
+the operations decision (R3), treasury policy, and the focused over-cap check (R4). Session 03 adds vendor
+settlement, restart recovery and the credit-gated dispatch (R5, R6). Each run prints its stages in order: the
+**operations decision** at 00:10 UTC, the **treasury policy** checks, the **funding result**, then **settlement**.
+Spot never enters settlement. Standby goes through:
+
+`Standby fulfilled → vendor transfer confirmed → waiting for credit → matching simulated credit received → batch dispatched`
+
+The on-chain quiet-night expiry is a later stretch item.
 
 ## Operations decision (R3)
 
@@ -70,6 +74,113 @@ Each run includes two guard checks:
 Both checks run inside `npm run compare`. `npm run standby` runs both alone, and `npm run spot` runs the
 wrong-recipient check.
 
+## Vendor settlement and credit-gated dispatch (R5, R6)
+
+**What is chain evidence and what is simulated.** The funding exercise receipt, the vendor payment receipt, its
+MockUSDC `Transfer` log, treasury nonces and token balances are real transactions and reads on local Anvil. The
+vendor's presented deposit intent, the credit acknowledgment and the dispatch are **simulated**. The dispatch is a
+durable record in a local ledger; no GPU is provisioned. The CLI labels each line `CHAIN RECEIPT`, `CHAIN` or
+`SIMULATED`.
+
+`src/settlement.ts` is the settlement executor. It works from a durable job record (`src/jobstore.ts`):
+
+1. **Entry from verified full funding.** After the Standby exercise passes treasury's receipt checks, the run writes
+   the job's `funded` record. That requires an approved Standby funding, a successful exercise receipt, exactly
+   10,000 MockUSDC received, spend within the 10,250 MockUSTB cap, and zero remaining entitlement and obligation.
+   The record carries the funding receipt reference, the approved vendor intent, the chain ID and genesis hash, the
+   deployment addresses, and the treasury and vendor balances and treasury nonce at that checkpoint. Spot (SHORT)
+   never writes one.
+2. **Payment-time check.** Immediately before payment, the intent the vendor simulator presents is checked field by
+   field against the record's approved intent and treasury policy: bound job, intent ID, vendor, chain, MockUSDC
+   token, recipient and exact amount. The live chain is checked against the funded checkpoint: chain ID, genesis,
+   MockUSDC code, the funding receipt in the same block, treasury and vendor balances, and the treasury nonce. The
+   local signer must also be the approved treasury. Any failure is a payment-stage **hold** with its reasons,
+   persisted, and nothing is signed.
+3. **Sign, persist, then broadcast.** The executor builds a separate ERC-20 `transfer` of exactly 10,000 MockUSDC
+   and signs it locally with the treasury's Anvil test account, the same account that received the funding. The
+   account is derived from Anvil's public test mnemonic, index 6. The executor recovers the signer from the signed
+   bytes and checks it against the treasury. Before broadcast, it atomically saves the signer, nonce, signed bytes and
+   expected hash (stage `payment-signed`): write to a temp file, fsync, rename, fsync the directory. Key material is
+   never written or printed. The funding exercise keeps its existing node-signed path. The payment block is placed at
+   00:11 UTC on the fixture clock.
+4. **Confirmation.** Payment is confirmed only from a successful receipt for the saved hash containing exactly one
+   `Transfer` log from the approved MockUSDC contract, from treasury to the approved recipient, for the exact value.
+5. **Restart reconciliation.** A replacement process resumes at `payment-signed` and reconciles the saved hash
+   before any send. First it checks the live chain and the original funding receipt against the funded checkpoint:
+   chain ID, genesis, MockUSDC code, and the funding exercise receipt in the recorded block from treasury to the
+   approved route. A conflict holds, and no recovered receipt is accepted. Then:
+   - a matching successful receipt advances the job (balances are not compared here, because a successful payment
+     legitimately changes them);
+   - a pending transaction is waited on (bounded);
+   - if the hash is absent, the treasury and vendor MockUSDC balances are unchanged since the funded checkpoint, and
+     the saved nonce is unused, the **exact saved signed bytes** are rebroadcast (same nonce, same hash);
+   - anything else holds with a reason, for example a consumed nonce without a matching receipt or a receipt that
+     does not match.
+
+   Settlement never calls the ExerciseRouter and never signs a second payment.
+6. **Credit gate.** After confirmation the job waits through a controlled delay with zero dispatches
+   (`--credit-delay-ms`, default 3000). A simulated acknowledgment is accepted only if it matches the approved intent
+   and the confirmed payment hash, amount and 1:1 credit. A mismatched acknowledgment is rejected with its reason and
+   leaves zero dispatches.
+7. **Dispatch once.** The accepted credit is persisted, then one dispatch record keyed by job ID goes into
+   `dispatch-ledger.json`. A replayed acknowledgment or a restart after dispatch returns the existing dispatch ID,
+   and the count stays at one.
+
+**Single-executor scope.** One settlement executor is active per job. Each process claims the job with an
+exclusive-create lock file holding its pid. A second executor is refused while that pid is alive. A lock left by a
+process that exited, such as one killed at an interruption point, is stale, and the next executor takes it over.
+Concurrent executors on other hosts, and two processes racing for the same stale lock, are out of scope.
+
+**Who owns Anvil.**
+
+- `spot`, `standby`, `compare`: the CLI process starts a fresh Anvil, funds, settles in-process, and stops Anvil on
+  exit (automatic cleanup).
+- `settle-case`: the harness process starts one fresh Anvil per case, owns it for the whole case, and funds the job
+  once in-process. It then runs separate `node src/cli.ts settle` child processes, one after another, against the
+  same RPC endpoint and job record. It stops Anvil when the case ends.
+- `settle`: one executor process on an Anvil it does not own. It never starts or stops a node. Exit status: 0
+  dispatched, 3 held, 4 payment still pending. An interrupted process dies by `SIGKILL`.
+
+### Settlement commands
+
+```bash
+# from demo/gpu-overflow
+npm run compare                                # spot: not entered (0 vendor transfers, 0 dispatches);
+                                               # standby: pay, credit pending, mismatched ack rejected, matching
+                                               # credit, one dispatch, then replay and reload keep the same ID
+node src/cli.ts settle-case before-broadcast   # crash after persisting the signed attempt, before broadcast;
+                                               # resume rebroadcasts the saved bytes
+node src/cli.ts settle-case after-broadcast    # crash after submitting, before saving receipt confirmation;
+                                               # resume reconciles the saved hash with no send
+node src/cli.ts settle-case intent-mismatch    # wrong recipient presented after funding: payment-stage hold
+node src/cli.ts settle-case nonce-conflict     # supplementary: a different treasury tx consumes the saved nonce;
+                                               # resume holds
+node src/cli.ts settle-case checkpoint-conflict  # crash after broadcast, then the record's funded checkpoint is
+                                               # edited to conflict with the chain: resume holds without accepting
+                                               # the matching payment receipt, credit or dispatch
+node src/cli.ts settle-case all                # all five, each on a fresh chain with fresh job state
+```
+
+In the two crash cases, the harness runs four processes in order: (1) an interrupted payment, (2) the replacement
+process that resumes, which also gets a mismatched acknowledgment first in `before-broadcast`, (3) a restart after
+dispatch, and (4) a replay of the matching acknowledgment. After the cases finish, the harness asserts the following
+from chain reads:
+
+- the persisted hash equals the resumed receipt hash;
+- exactly one matching `Transfer` log exists after the funded checkpoint, and none existed before resume in
+  `before-broadcast`;
+- the vendor balance rose by exactly 10,000,000,000 raw;
+- no transaction went to the ExerciseRouter after funding;
+- the treasury sent exactly one transaction after funding, with the saved nonce;
+- the dispatch ID and the single ledger record are the same after the restart and the replay.
+
+Each case takes about 10 seconds (all five: about 50 seconds). Pass `--port` to use a port other than 8545.
+
+State is written under `runs/state/<scope>/<mode-or-case>/`, which is recreated fresh on every run. Evidence goes to
+`runs/settlement-case-<case>.json` and `runs/settlement-case-<case>-funding.json` (gitignored). The waiting-on-pending
+branch of reconciliation is implemented but no case exercises it, because Anvil automines every submitted
+transaction.
+
 ## Prerequisites
 
 | Tool | Version |
@@ -95,13 +206,19 @@ npm run compare      # clean spot run, then clean standby run, then the starting
 build is needed on a fresh checkout. Each run starts its own Anvil on port 8545, which must be free, and stops it
 afterwards. Pass `--port` to use another: `node src/cli.ts compare --port 8600`.
 
-Evidence for each run is written to `demo/gpu-overflow/runs/<mode>.json` (gitignored).
+Evidence for each run is written to `demo/gpu-overflow/runs/<mode>.json`, and job state to
+`demo/gpu-overflow/runs/state/` (both gitignored).
 
 ## Layout
 
 - `src/fixture.ts`: fixture clock, the calibrated and frozen values, workload cases, and the vendor intent.
 - `src/operations.ts`: the operations decision (R3). Pure and keyless.
 - `src/treasury.ts`: treasury policy, pre-funding checks and receipt verification (R4).
+- `src/settlement.ts`: settlement executor: funded checkpoint, payment-time check, local signing, persist before
+  broadcast, receipt confirmation, restart reconciliation, credit gate and dispatch (R5, R6).
+- `src/jobstore.ts`: atomic job record, single-executor lock, dispatch ledger keyed by job ID.
+- `src/vendor.ts`: vendor simulator: presented intent and credit acknowledgments (simulated).
+- `src/cases.ts`: settlement acceptance harness and the chain evidence it reports.
 - `src/chain.ts`: Anvil lifecycle, forge invocation, authoritative reads, clock control, revert decoding.
 - `src/run.ts`: the two runs and their assertions.
 - `src/cli.ts`: entry point.
