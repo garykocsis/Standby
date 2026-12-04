@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { foundry } from "viem/chains";
-import type { Address, Hex } from "viem";
+import { decodeErrorResult, encodeFunctionData, type Address, type Hex } from "viem";
 
 import {
   ABIS,
@@ -37,11 +37,34 @@ import {
   type Broadcast,
   type Commitment,
   type Ctx,
+  type Economy,
   type PoolKey,
   type Service,
   type SwapParams,
 } from "./chain.ts";
-import { ACCOUNTS, CHECKPOINT_DECISION, CLOCK, FROZEN, LP_TICK_LOWER, LP_TICK_UPPER, TOP_UP } from "./fixture.ts";
+import {
+  ACCOUNTS,
+  AFTERNOON_FORECAST,
+  CLOCK,
+  EVENING_CHECKPOINT,
+  FROZEN,
+  LP_TICK_LOWER,
+  LP_TICK_UPPER,
+  TOP_UP,
+  VENDOR,
+  WORKLOAD_CASES,
+  fixtureVendorIntent,
+  type VendorIntent,
+} from "./fixture.ts";
+import { decideCheckpoint, describeDecision, iso, type TopUpRequest } from "./operations.ts";
+import {
+  describeChecks,
+  evaluateFunding,
+  treasuryPolicy,
+  verifyFundingReceipt,
+  type FundingApproval,
+  type TreasuryPolicy,
+} from "./treasury.ts";
 
 export type Mode = "spot" | "standby";
 
@@ -63,8 +86,6 @@ export function fmt(raw: bigint): string {
   const fraction = (abs % 1_000_000n).toString().padStart(6, "0");
   return `${raw} (${negative ? "-" : ""}${whole}.${fraction})`;
 }
-
-const iso = (seconds: bigint) => new Date(Number(seconds) * 1000).toISOString().replace(".000Z", "Z");
 
 /*//////////////////////////////////////////////////////////////
                       PRE-ADMISSION START STATE
@@ -187,7 +208,8 @@ export async function runMode(mode: Mode, options: RunOptions) {
 
     say(`[${mode}] pre-admission: S=${fmt(start.supportingCapacity)} O=${start.obligation} tick=${start.pool.tick} L=${start.pool.liquidity}`);
 
-    const evidence: Record<string, unknown> = { mode, decision: CHECKPOINT_DECISION, sqrtPriceLimitX96: limit, start };
+    const evidence: Record<string, unknown> = { mode, afternoonForecast: AFTERNOON_FORECAST, sqrtPriceLimitX96: limit, start };
+    say(`[${mode}] afternoon forecast ${iso(AFTERNOON_FORECAST.at)} (scenario input): ${AFTERNOON_FORECAST.note} -> ${AFTERNOON_FORECAST.action}`);
     const broadcasts: Record<string, Broadcast> = {};
 
     /* ---------------- Admission (20:10) ---------------- */
@@ -289,17 +311,46 @@ export async function runMode(mode: Mode, options: RunOptions) {
       say(`[standby] trade 2 REFUSED (simulation only, eth_call at block.timestamp ${iso(simulatedAt)}): S'=${fmt(rejection.prospectiveCapacity)} < O=${fmt(rejection.obligation)}`);
     }
 
-    /* ---------------- Checkpoint (00:10) ---------------- */
+    /* ---------------- Checkpoint (00:10): operations decision ---------------- */
+    const overflowCase = WORKLOAD_CASES.overflow;
+    const decision = decideCheckpoint(EVENING_CHECKPOINT, overflowCase.workload, overflowCase.option);
+    say(`\n[${mode}] == operations decision (scenario time ${iso(EVENING_CHECKPOINT.at)}; no signing key)`);
+    for (const line of describeDecision(decision)) say(`[${mode}]   ${line}`);
+    assert.equal(decision.kind, "request-top-up", "the overflow workload requests the approved top-up");
+    const request = (decision as Extract<typeof decision, { kind: "request-top-up" }>).request;
+    evidence.operationsDecision = decision;
+
+    /* ---------------- Checkpoint (00:10): treasury policy ---------------- */
+    const policy = treasuryPolicy(addresses);
+    const intent = fixtureVendorIntent(addresses.usdc);
+    evidence.vendorIntent = intent;
+
+    evidence.wrongRecipientGuard = await wrongRecipientGuard(ctx, poolId, commitmentArg, policy, mode, request, intent, say);
+
+    say(`\n[${mode}] == treasury policy (approved fixture vendor intent ${intent.intentId})`);
+    const verdict = await evaluateFunding(ctx, policy, mode, request, intent, EVENING_CHECKPOINT.at);
+    for (const line of describeChecks(verdict.checks)) say(`[${mode}]   ${line}`);
+    if (!verdict.approved) throw new Error(`treasury held the approved request: ${verdict.reasons.join("; ")}`);
+    const approval = verdict.approval;
+    evidence.treasuryApproval = { checks: verdict.checks, approval };
+    say(`[${mode}]   APPROVED: ${mode} funding of ${fmt(approval.amount)} MockUSDC via ${approval.route}${approval.maxInput !== undefined ? `, max input ${fmt(approval.maxInput)} MockUSTB` : ""}`);
+
+    /* ---------------- Checkpoint (00:10): funding ---------------- */
     const preCheckpoint = await readEconomy(ctx, poolId, commitmentArg);
-    say(`[${mode}] checkpoint decision: ${CHECKPOINT_DECISION.decision} (${CHECKPOINT_DECISION.source}); pre-attempt S=${fmt(preCheckpoint.supportingCapacity)} O=${fmt(preCheckpoint.obligation)}`);
+    say(`\n[${mode}] == funding: pre-attempt S=${fmt(preCheckpoint.supportingCapacity)} O=${fmt(preCheckpoint.obligation)}`);
 
     if (mode === "spot") {
       assert.ok(preCheckpoint.supportingCapacity < TOP_UP, "supporting capacity is below 10,000 before the attempt");
+      assert.equal(approval.route.toLowerCase(), addresses.swapPerimeter.toLowerCase(), "approved spot route");
+      assert.ok(sameJson(approval.poolKey, key), "approved pool key is the service pool key");
 
-      const request = swap(TOP_UP);
-      const outcome = await simulate(ctx, ACCOUNTS.treasury, addresses.swapPerimeter, swapCalldata(key, request));
-      const tx = await sendSwap(ctx, ACCOUNTS.treasury, key, request, CLOCK.checkpoint);
+      const acquisition = swap(approval.amount);
+      const outcome = await simulate(ctx, approval.signer, approval.route, swapCalldata(key, acquisition));
+      const tx = await sendSwap(ctx, approval.signer, key, acquisition, approval.decidedAt);
       broadcasts.spotAcquisition = tx;
+      const receiptChecks = await verifyFundingReceipt(ctx, policy, approval, tx);
+      for (const line of describeChecks(receiptChecks)) say(`[spot]   receipt ${line}`);
+      assert.ok(receiptChecks.every((c) => c.ok), "spot funding receipt passes treasury verification");
 
       const post = await readEconomy(ctx, poolId);
       const received = post.balances.treasuryUsdc - preCheckpoint.balances.treasuryUsdc;
@@ -342,9 +393,12 @@ export async function runMode(mode: Mode, options: RunOptions) {
         supportingCapacityAfter: post.supportingCapacity,
       };
       say(`[spot] treasury request ${fmt(TOP_UP)} at ${iso(tx.blockTimestamp)} tx ${tx.hash} status ${tx.status}: received ${fmt(received)}, spent ${fmt(spent)} MockUSTB; reached boundary: ${post.pool.sqrtPriceX96 === limit}`);
+      say(`[spot] FUNDING RESULT: SHORT. ${fmt(received)} of ${fmt(TOP_UP)} MockUSDC; the job cannot be funded in full, so no vendor payment follows`);
+      evidence.fundingResult = { result: "short", received, requested: TOP_UP };
     } else {
-      const outcome = await exerciseStandby(ctx, poolId, preCheckpoint, evidence, broadcasts, options, say);
-      void outcome;
+      await exerciseStandby(ctx, poolId, preCheckpoint, policy, approval, evidence, broadcasts, options, say);
+      say(`[standby] FUNDING RESULT: FUNDED. Exactly ${fmt(TOP_UP)} MockUSDC is in the treasury; vendor payment is Session 03`);
+      evidence.fundingResult = { result: "funded", received: TOP_UP, requested: TOP_UP };
     }
 
     const final = await readEconomy(ctx, poolId, commitmentArg);
@@ -354,46 +408,41 @@ export async function runMode(mode: Mode, options: RunOptions) {
     mkdirSync(path.join(REPO_ROOT, "demo/gpu-overflow/runs"), { recursive: true });
     writeFileSync(path.join(REPO_ROOT, "demo/gpu-overflow/runs", `${mode}.json`), json(evidence, 2));
 
-    return { mode, start, evidence, broadcasts };
+    return { mode, start, evidence, broadcasts, request };
   } finally {
     await anvil.stop();
   }
 }
 
 /*//////////////////////////////////////////////////////////////
-                       PROTECTED EXERCISE PATH
+                      GUARD STATE AND SNAPSHOTS
 //////////////////////////////////////////////////////////////*/
 
-async function exerciseStandby(
-  ctx: Ctx,
-  poolId: Hex,
-  pre: Awaited<ReturnType<typeof readEconomy>>,
-  evidence: Record<string, unknown>,
-  broadcasts: Record<string, Broadcast>,
-  options: RunOptions,
-  say: (line: string) => void,
-) {
-  const { addresses } = ctx;
-  const exercise = (maxInput: bigint) => () =>
-    ctx.wallet.writeContract({
-      account: ACCOUNTS.treasury,
-      chain: foundry,
-      address: addresses.exerciseRouter,
-      abi: ABIS.exerciseRouter,
-      functionName: "exercise",
-      args: [COMMITMENT_ID, TOP_UP, maxInput],
-      gas: 15_000_000n,
-    });
+/**
+ * Everything a held or simulated funding attempt must leave unchanged: the latest block, the treasury's nonce (no
+ * transaction sent), the economic state (pool, capacity, obligations, entitlement, balances), and the MockUSDC
+ * balances of the vendor deposit address and the wrong recipient (no vendor transfer).
+ */
+async function readGuardState(ctx: Ctx, poolId: Hex, commitmentId: bigint | undefined) {
+  const block = await ctx.pub.getBlock();
+  return {
+    block: { number: block.number, hash: block.hash, timestamp: block.timestamp },
+    treasuryNonce: await ctx.pub.getTransactionCount({ address: ACCOUNTS.treasury }),
+    economy: await readEconomy(ctx, poolId, commitmentId),
+    vendorUsdc: await balanceOf(ctx, ctx.addresses.usdc, VENDOR.depositAddress),
+    wrongRecipientUsdc: await balanceOf(ctx, ctx.addresses.usdc, VENDOR.wrongRecipient),
+  };
+}
 
-  /* Trial: measure the real MockUSTB cost from the pre-exercise state, then restore that state. */
+/**
+ * Runs `fn` from an evm snapshot, then restores it and proves the restoration: same block number, timestamp and
+ * hash, and identical economic state.
+ */
+async function inRestoredSnapshot<T>(ctx: Ctx, poolId: Hex, pre: Economy, fn: () => Promise<T>) {
   const preBlock = await ctx.pub.getBlock();
   const snapshotId = await ctx.test.snapshot();
 
-  const trial = await sendAt(ctx, CLOCK.checkpoint, exercise(TRIAL_MAX_INPUT));
-  assert.equal(trial.status, "success", "trial exercise succeeds");
-  const afterTrial = await readEconomy(ctx, poolId, COMMITMENT_ID);
-  const cost = pre.balances.treasuryUstb - afterTrial.balances.treasuryUstb;
-  assert.equal(afterTrial.balances.treasuryUsdc - pre.balances.treasuryUsdc, TOP_UP, "trial delivers exactly 10,000");
+  const result = await fn();
 
   await ctx.test.revert({ id: snapshotId });
 
@@ -404,12 +453,104 @@ async function exerciseStandby(
   assert.equal(restoredBlock.hash, preBlock.hash, "snapshot restores the latest block");
   assert.ok(sameJson(pre, restored), "snapshot restores the full economic state");
 
-  const approvedCap = FROZEN.approvedInputCap;
+  return {
+    result,
+    restoration: { blockNumber: restoredBlock.number, blockTimestamp: restoredBlock.timestamp, stateEqual: true },
+  };
+}
+
+/*//////////////////////////////////////////////////////////////
+                   WRONG-RECIPIENT GUARD (TREASURY)
+//////////////////////////////////////////////////////////////*/
+
+/**
+ * The approved operations request with the fixture intent changed in one field: the recipient. Treasury must hold
+ * with exactly that reason, and no funding path may run: no transaction, no state or balance change.
+ */
+async function wrongRecipientGuard(
+  ctx: Ctx,
+  poolId: Hex,
+  commitmentId: bigint | undefined,
+  policy: TreasuryPolicy,
+  mode: Mode,
+  request: TopUpRequest,
+  intent: VendorIntent,
+  say: (line: string) => void,
+) {
+  const tampered: VendorIntent = { ...intent, recipient: VENDOR.wrongRecipient };
+  say(`\n[${mode}] == guard check: wrong-recipient intent (recipient ${tampered.recipient}; every other field unchanged)`);
+
+  const before = await readGuardState(ctx, poolId, commitmentId);
+  const verdict = await evaluateFunding(ctx, policy, mode, request, tampered, EVENING_CHECKPOINT.at);
+  const after = await readGuardState(ctx, poolId, commitmentId);
+
+  assert.equal(verdict.approved, false, "treasury holds the wrong-recipient intent");
+  const failed = verdict.checks.filter((c) => !c.ok);
+  assert.deepEqual(failed.map((c) => c.name), ["intent recipient"], "the recipient is the only failed check");
+  assert.ok(sameJson(before, after), "no funding path ran: block, treasury nonce, economy and vendor balances unchanged");
+
+  for (const c of failed) say(`[${mode}]   FAIL  ${c.name}: ${c.detail}`);
+  say(`[${mode}]   (${verdict.checks.length - failed.length} other checks passed)`);
+  say(`[${mode}]   HOLD: no ${mode} funding call; latest block ${after.block.number}, treasury nonce ${after.treasuryNonce} and all balances unchanged`);
+
+  return {
+    evidenceKind: "TREASURY HOLD (no transaction sent; chain reads before and after)",
+    tamperedIntent: tampered,
+    failedChecks: failed,
+    before,
+    after,
+  };
+}
+
+/*//////////////////////////////////////////////////////////////
+                       PROTECTED EXERCISE PATH
+//////////////////////////////////////////////////////////////*/
+
+async function exerciseStandby(
+  ctx: Ctx,
+  poolId: Hex,
+  pre: Economy,
+  policy: TreasuryPolicy,
+  approval: FundingApproval,
+  evidence: Record<string, unknown>,
+  broadcasts: Record<string, Broadcast>,
+  options: RunOptions,
+  say: (line: string) => void,
+) {
+  assert.equal(approval.mode, "standby");
+  assert.equal(approval.commitmentId, COMMITMENT_ID);
+  assert.equal(approval.route.toLowerCase(), ctx.addresses.exerciseRouter.toLowerCase(), "approved exercise route");
+
+  const exerciseArgs = (maxInput: bigint) => [approval.commitmentId!, approval.amount, maxInput] as const;
+  const exercise = (maxInput: bigint) => () =>
+    ctx.wallet.writeContract({
+      account: approval.signer,
+      chain: foundry,
+      address: approval.route,
+      abi: ABIS.exerciseRouter,
+      functionName: "exercise",
+      args: exerciseArgs(maxInput),
+      gas: 15_000_000n,
+    });
+
+  /* Trial: measure the real MockUSTB cost from the pre-exercise state, then restore that state. */
+  const trialRun = await inRestoredSnapshot(ctx, poolId, pre, async () => {
+    const trial = await sendAt(ctx, approval.decidedAt, exercise(TRIAL_MAX_INPUT));
+    assert.equal(trial.status, "success", "trial exercise succeeds");
+    const afterTrial = await readEconomy(ctx, poolId, COMMITMENT_ID);
+    assert.equal(afterTrial.balances.treasuryUsdc - pre.balances.treasuryUsdc, TOP_UP, "trial delivers exactly 10,000");
+    return { trial, cost: pre.balances.treasuryUstb - afterTrial.balances.treasuryUstb };
+  });
+  const { trial, cost } = trialRun.result;
+  const restoration = trialRun.restoration;
+
+  const approvedCap = approval.maxInput!;
   const testCap = FROZEN.testInputCap;
   const proposedApproved = (cost * 101n + 99n) / 100n;
   const proposedTest = (cost * 99n) / 100n;
 
   if (options.enforceFrozen) {
+    assert.equal(approvedCap, FROZEN.approvedInputCap, "treasury supplies the frozen approved cap");
     assert.equal(cost, FROZEN.measuredExerciseCost, "measured exercise cost matches the frozen value");
     assert.ok(approvedCap > cost, "approved cap is above the measured cost");
     assert.ok(testCap < cost, "test cap is below the measured cost");
@@ -422,17 +563,26 @@ async function exerciseStandby(
     measuredMockUstbCost: cost,
     proposedApprovedCap: proposedApproved,
     proposedTestCap: proposedTest,
-    restoration: { blockNumber: restoredBlock.number, blockTimestamp: restoredBlock.timestamp, stateEqual: true },
+    restoration,
   };
-  say(`[standby] trial exercise cost ${fmt(cost)} MockUSTB (trial tx ${trial.hash}, reverted); restored block ${restoredBlock.number} @ ${iso(restoredBlock.timestamp)}, state identical`);
-  say(`[standby] caps: frozen approved ${fmt(approvedCap)}, frozen test ${fmt(testCap)}; calibration proposes approved ${fmt(proposedApproved)}, test ${fmt(proposedTest)}`);
+  say(`[standby] trial exercise cost ${fmt(cost)} MockUSTB (trial tx ${trial.hash}, reverted); restored block ${restoration.blockNumber} @ ${iso(restoration.blockTimestamp)}, state identical`);
+  say(`[standby] caps: treasury-approved ${fmt(approvedCap)}, frozen test ${fmt(testCap)} (focused check only, not a policy option); calibration proposes approved ${fmt(proposedApproved)}, test ${fmt(proposedTest)}`);
 
-  /* Real exercise under the approved cap. */
+  /* Focused over-cap check: the same authorized exercise at the checkpoint, with the test cap. Simulation only. */
+  const overCapCap = options.enforceFrozen ? testCap : proposedTest;
+  evidence.overCapCheck = await overCapCheck(ctx, poolId, pre, approval, overCapCap, cost, exerciseArgs, options, say);
+
+  /* Real exercise under the treasury-approved cap. */
   const capForRun = options.enforceFrozen ? approvedCap : proposedApproved;
-  const tx = await sendAt(ctx, CLOCK.checkpoint, exercise(capForRun));
+  say(`\n[standby] == approved exercise (BROADCAST): treasury-supplied cap ${fmt(capForRun)} MockUSTB`);
+  const tx = await sendAt(ctx, approval.decidedAt, exercise(capForRun));
   broadcasts.exercise = tx;
   assert.equal(tx.status, "success", "exercise succeeds");
   assert.ok(tx.blockTimestamp >= CLOCK.windowOpen && tx.blockTimestamp < CLOCK.windowClose, "exercise inside window");
+
+  const receiptChecks = await verifyFundingReceipt(ctx, policy, approval, tx);
+  for (const line of describeChecks(receiptChecks)) say(`[standby]   receipt ${line}`);
+  assert.ok(receiptChecks.every((c) => c.ok), "exercise receipt passes treasury verification");
 
   const post = await readEconomy(ctx, poolId, COMMITMENT_ID);
   const received = post.balances.treasuryUsdc - pre.balances.treasuryUsdc;
@@ -446,8 +596,10 @@ async function exerciseStandby(
   assert.equal(post.obligation, 0n, "aggregate obligation is zero");
 
   evidence.exercise = {
+    evidenceKind: "BROADCAST RECEIPT (on the final chain)",
     tx: tx.hash,
     blockTimestamp: tx.blockTimestamp,
+    receiptChecks,
     approvedCapUsed: capForRun,
     treasuryUsdcReceived: received,
     treasuryUstbSpent: spent,
@@ -457,4 +609,77 @@ async function exerciseStandby(
     supportingCapacityAfter: post.supportingCapacity,
   };
   say(`[standby] exercise at ${iso(tx.blockTimestamp)} tx ${tx.hash}: received ${fmt(received)} MockUSDC, spent ${fmt(spent)} MockUSTB (cap ${fmt(capForRun)}), remaining entitlement ${post.commitment!.remainingEntitlement}, O=${post.obligation}`);
+}
+
+/*//////////////////////////////////////////////////////////////
+                       FOCUSED OVER-CAP CHECK
+//////////////////////////////////////////////////////////////*/
+
+/**
+ * From the restored pre-exercise state, mine one empty block at the checkpoint so an `eth_call` observes the
+ * exercise window, then simulate the same authorized treasury exercise with the test cap. The router must
+ * revert with `ExerciseRouter__ExerciseCostExceedsMaxInput(actualInput, maxInput)`. The snapshot is then
+ * restored and verified, so the approved exercise runs from the same state as the trial.
+ */
+async function overCapCheck(
+  ctx: Ctx,
+  poolId: Hex,
+  pre: Economy,
+  approval: FundingApproval,
+  testCap: bigint,
+  measuredCost: bigint,
+  exerciseArgs: (maxInput: bigint) => readonly [bigint, bigint, bigint],
+  options: RunOptions,
+  say: (line: string) => void,
+) {
+  const run = await inRestoredSnapshot(ctx, poolId, pre, async () => {
+    await mineAt(ctx, approval.decidedAt);
+    const simulatedAt = await simulationTimestamp(ctx);
+    assert.equal(simulatedAt, approval.decidedAt, "the over-cap simulation observes the checkpoint time");
+
+    const before = await readGuardState(ctx, poolId, COMMITMENT_ID);
+    const data = encodeFunctionData({ abi: ABIS.exerciseRouter, functionName: "exercise", args: exerciseArgs(testCap) });
+    const outcome = await simulate(ctx, approval.signer, approval.route, data);
+    const after = await readGuardState(ctx, poolId, COMMITMENT_ID);
+    return { simulatedAt, before, after, outcome };
+  });
+
+  const { simulatedAt, before, after, outcome } = run.result;
+  assert.equal(outcome.ok, false, "the over-cap exercise reverts");
+  assert.ok(!outcome.ok && outcome.data, "the over-cap revert carries data");
+
+  const decoded = decodeErrorResult({ abi: ABIS.exerciseRouter, data: (outcome as { data: Hex }).data });
+  const [actualInput, maxInput] = decoded.args as unknown as [bigint, bigint];
+  assert.equal(decoded.errorName, "ExerciseRouter__ExerciseCostExceedsMaxInput");
+  assert.equal(actualInput, measuredCost, "actualInput equals the measured exercise cost");
+  assert.equal(maxInput, testCap, "maxInput equals the supplied test cap");
+  if (options.enforceFrozen) {
+    assert.equal(actualInput, 10_169_745_767n, "actualInput raw");
+    assert.equal(maxInput, 10_100_000_000n, "maxInput raw");
+  }
+
+  assert.ok(sameJson(before, after), "block, treasury nonce, economy and vendor balances unchanged by the simulation");
+  const b = before.economy;
+  const a = after.economy;
+  assert.equal(a.commitment!.remainingEntitlement, TOP_UP, "remaining entitlement unchanged at 10,000");
+  assert.equal(a.obligation, TOP_UP, "aggregate obligation unchanged at 10,000");
+  assert.equal(a.commitmentObligation, TOP_UP, "commitment obligation unchanged at 10,000");
+  assert.equal(after.vendorUsdc, before.vendorUsdc, "no vendor transfer");
+
+  say(`\n[standby] == focused over-cap check (SIMULATION ONLY: eth_call at block.timestamp ${iso(simulatedAt)}; no transaction broadcast)`);
+  say(`[standby]   same authorized exercise: signer ${approval.signer}, commitment ${approval.commitmentId}, q ${fmt(approval.amount)}, test cap ${fmt(testCap)}`);
+  say(`[standby]   reverted: ${decoded.errorName}(${actualInput}, ${maxInput})`);
+  say(`[standby]   before/after: remaining entitlement ${b.commitment!.remainingEntitlement}/${a.commitment!.remainingEntitlement}, commitment O ${b.commitmentObligation}/${a.commitmentObligation}, aggregate O ${b.obligation}/${a.obligation}`);
+  say(`[standby]   before/after: treasury MockUSDC ${b.balances.treasuryUsdc}/${a.balances.treasuryUsdc}, treasury MockUSTB ${b.balances.treasuryUstb}/${a.balances.treasuryUstb}, vendor MockUSDC ${before.vendorUsdc}/${after.vendorUsdc}`);
+  say(`[standby]   HOLD: over-cap; no vendor transfer; snapshot restored to block ${run.restoration.blockNumber} @ ${iso(run.restoration.blockTimestamp)}, state identical`);
+
+  return {
+    evidenceKind: "SIMULATION ONLY (eth_call after an empty block at the checkpoint; snapshot reverted; no transaction broadcast)",
+    simulationBlockTimestamp: simulatedAt,
+    testCap,
+    error: { name: decoded.errorName, actualInput, maxInput },
+    before,
+    after,
+    restoration: run.restoration,
+  };
 }
