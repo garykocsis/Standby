@@ -57,6 +57,7 @@ import {
   type VendorIntent,
 } from "./fixture.ts";
 import { decideCheckpoint, describeDecision, iso, type TopUpRequest } from "./operations.ts";
+import type { FundedHandoff } from "./settlement.ts";
 import {
   describeChecks,
   evaluateFunding,
@@ -68,11 +69,25 @@ import {
 
 export type Mode = "spot" | "standby";
 
+/** The funding result handed to whatever follows funding: settlement for `funded`, nothing for `short`. */
+export type FundingOutcome =
+  | { result: "short"; received: bigint; requested: bigint }
+  | { result: "funded"; handoff: FundedHandoff };
+
 export interface RunOptions {
   port: number;
   /** When false, frozen calibrated values are measured and reported but not asserted (calibration only). */
   enforceFrozen: boolean;
   log?: (line: string) => void;
+  /**
+   * An Anvil endpoint owned by the caller. The run deploys onto it and leaves it running. Omitted: the run starts its
+   * own fresh Anvil on `port` and stops it afterwards.
+   */
+  rpcUrl?: string;
+  /** Evidence file name under `runs/`. Defaults to `<mode>.json`. */
+  evidenceFile?: string;
+  /** Runs after the funding result, while the chain is still up. Its return value is kept as `evidence.settlement`. */
+  afterFunding?: (ctx: Ctx, outcome: FundingOutcome) => Promise<unknown>;
 }
 
 const COMMITMENT_ID = 1n;
@@ -178,10 +193,12 @@ interface Step {
 
 export async function runMode(mode: Mode, options: RunOptions) {
   const say = options.log ?? (() => {});
-  const anvil = await startAnvil(options.port);
+  const anvil = options.rpcUrl
+    ? { rpcUrl: options.rpcUrl, stop: async () => {} }
+    : await startAnvil(options.port);
 
   try {
-    say(`[${mode}] fresh Anvil on ${anvil.rpcUrl}, genesis ${iso(CLOCK.genesis)}`);
+    say(`[${mode}] ${options.rpcUrl ? "caller-owned" : "fresh"} Anvil on ${anvil.rpcUrl}, genesis ${iso(CLOCK.genesis)}`);
     say(`[${mode}] deploying with script/DeployDemoEnvironment.s.sol and bootstrapping script/gpu/BootstrapGpuOverflow.s.sol`);
 
     const addresses = deployAndBootstrap(anvil.rpcUrl);
@@ -337,6 +354,7 @@ export async function runMode(mode: Mode, options: RunOptions) {
 
     /* ---------------- Checkpoint (00:10): funding ---------------- */
     const preCheckpoint = await readEconomy(ctx, poolId, commitmentArg);
+    let fundingOutcome: FundingOutcome;
     say(`\n[${mode}] == funding: pre-attempt S=${fmt(preCheckpoint.supportingCapacity)} O=${fmt(preCheckpoint.obligation)}`);
 
     if (mode === "spot") {
@@ -395,20 +413,32 @@ export async function runMode(mode: Mode, options: RunOptions) {
       say(`[spot] treasury request ${fmt(TOP_UP)} at ${iso(tx.blockTimestamp)} tx ${tx.hash} status ${tx.status}: received ${fmt(received)}, spent ${fmt(spent)} MockUSTB; reached boundary: ${post.pool.sqrtPriceX96 === limit}`);
       say(`[spot] FUNDING RESULT: SHORT. ${fmt(received)} of ${fmt(TOP_UP)} MockUSDC; the job cannot be funded in full, so no vendor payment follows`);
       evidence.fundingResult = { result: "short", received, requested: TOP_UP };
+      fundingOutcome = { result: "short", received, requested: TOP_UP };
     } else {
-      await exerciseStandby(ctx, poolId, preCheckpoint, policy, approval, evidence, broadcasts, options, say);
-      say(`[standby] FUNDING RESULT: FUNDED. Exactly ${fmt(TOP_UP)} MockUSDC is in the treasury; vendor payment is Session 03`);
+      const funded = await exerciseStandby(ctx, poolId, preCheckpoint, policy, approval, evidence, broadcasts, options, say);
+      say(`[standby] FUNDING RESULT: FUNDED. Exactly ${fmt(TOP_UP)} MockUSDC is in the treasury; settlement may begin`);
       evidence.fundingResult = { result: "funded", received: TOP_UP, requested: TOP_UP };
+      fundingOutcome = {
+        result: "funded",
+        handoff: {
+          ...funded,
+          approval,
+          intent,
+          overflowImageEquivalents: (decision as Extract<typeof decision, { kind: "request-top-up" }>).overflow.excess,
+        },
+      };
     }
+
+    if (options.afterFunding) evidence.settlement = await options.afterFunding(ctx, fundingOutcome);
 
     const final = await readEconomy(ctx, poolId, commitmentArg);
     evidence.final = final;
     evidence.broadcasts = broadcasts;
 
     mkdirSync(path.join(REPO_ROOT, "demo/gpu-overflow/runs"), { recursive: true });
-    writeFileSync(path.join(REPO_ROOT, "demo/gpu-overflow/runs", `${mode}.json`), json(evidence, 2));
+    writeFileSync(path.join(REPO_ROOT, "demo/gpu-overflow/runs", options.evidenceFile ?? `${mode}.json`), json(evidence, 2));
 
-    return { mode, start, evidence, broadcasts, request };
+    return { mode, start, evidence, broadcasts, request, outcome: fundingOutcome, rpcUrl: anvil.rpcUrl };
   } finally {
     await anvil.stop();
   }
@@ -516,7 +546,7 @@ async function exerciseStandby(
   broadcasts: Record<string, Broadcast>,
   options: RunOptions,
   say: (line: string) => void,
-) {
+): Promise<Omit<FundedHandoff, "approval" | "intent" | "overflowImageEquivalents">> {
   assert.equal(approval.mode, "standby");
   assert.equal(approval.commitmentId, COMMITMENT_ID);
   assert.equal(approval.route.toLowerCase(), ctx.addresses.exerciseRouter.toLowerCase(), "approved exercise route");
@@ -609,6 +639,16 @@ async function exerciseStandby(
     supportingCapacityAfter: post.supportingCapacity,
   };
   say(`[standby] exercise at ${iso(tx.blockTimestamp)} tx ${tx.hash}: received ${fmt(received)} MockUSDC, spent ${fmt(spent)} MockUSTB (cap ${fmt(capForRun)}), remaining entitlement ${post.commitment!.remainingEntitlement}, O=${post.obligation}`);
+
+  return {
+    exercise: tx,
+    receiptChecks,
+    received,
+    spent,
+    remainingEntitlement: post.commitment!.remainingEntitlement,
+    commitmentObligation: post.commitmentObligation!,
+    aggregateObligation: post.obligation,
+  };
 }
 
 /*//////////////////////////////////////////////////////////////
