@@ -39,3 +39,6 @@ frontend/public/standby-demo.json
 # GPU Overflow demo
 demo/gpu-overflow/node_modules/
 demo/gpu-overflow/runs/
+demo/gpu-overflow/output.txt
+
+

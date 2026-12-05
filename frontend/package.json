@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "verify:demo": "node scripts/verify-demo.mjs"
+    "verify:demo": "node scripts/verify-demo.mjs",
+    "check:replay": "node scripts/check-replay-evidence.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",
