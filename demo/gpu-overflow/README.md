@@ -263,6 +263,57 @@ afterwards. Pass `--port` to use another: `node src/cli.ts compare --port 8600`.
 Evidence for each run is written to `demo/gpu-overflow/runs/<mode>.json`, and job state to
 `demo/gpu-overflow/runs/state/` (both gitignored).
 
+## Replay UI
+
+`/?demo=gpu-overflow` in the Standby frontend replays one completed `npm run compare`, Spot beside Standby, one
+presenter click per beat. It reads only the two run files you load. It opens no chain connection, so it works after
+Anvil has stopped. `/` stays the canonical Standby app. Quiet night is not in the replay; it stays in the terminal.
+
+1. Generate the data (from `demo/gpu-overflow`; Anvil is started and stopped for you):
+
+   ```bash
+   npm ci
+   npm run typecheck
+   npm run compare      # writes runs/spot.json and runs/standby.json (gitignored)
+   ```
+
+2. Optionally check the pair from the terminal, with the same validation the page runs:
+
+   ```bash
+   cd ../../frontend
+   npm ci
+   npm run check:replay -- ../demo/gpu-overflow/runs/spot.json ../demo/gpu-overflow/runs/standby.json
+   ```
+
+3. Open the replay (from `frontend`; the build imports ABIs from `../out`, which `npm run compare` builds):
+
+   ```bash
+   npm run dev          # then open http://localhost:5173/?demo=gpu-overflow
+   ```
+
+4. Click **Choose the two run files** and select `runs/spot.json` and `runs/standby.json` together. The files stay
+   in the browser tab. **Next**, →, Space or PageDown advances; **Back**, ← or PageUp goes back. The beats are:
+   opening state, ordinary swap 1, ordinary swap 2, the shared 7:10 p.m. ET operations decision and treasury
+   approval, funding, then settlement in two clicks (vendor transfer with credit pending, then matching credit and
+   one dispatch). Every figure and hash on screen comes from the loaded files. Evidence and diagnostics sit in
+   collapsed details on each card.
+
+**Validation.** A pair is loaded only if all of the following hold:
+
+- it is exactly one `mode: "spot"` file and one `mode: "standby"` file;
+- every field each beat shows is present and well formed;
+- the pair passes the parity `npm run compare` enforces: the same pre-admission state with block numbers excluded,
+  the same fixture clock, the same operations decision and request, the same vendor intent, and the same swaps;
+- the evidence is internally consistent. For example, broadcast hashes match their receipts, the standby swap 2 has
+  no transaction, the funding receipt is `exercise.tx` and not the rolled-back `exerciseTrial.tx`, the vendor payment
+  is a separate transaction, and the credit and the dispatch cite that payment.
+
+Otherwise the page lists each problem by beat and loads nothing. Choosing files again recovers. The quiet-night file,
+settle-case outputs and malformed or truncated JSON are each rejected with a specific message.
+
+The two files carry no shared run ID, so the page cannot prove they came from the same `compare`. It shows each
+file's modification time, and warns if they are more than 5 minutes apart.
+
 ## Layout
 
 - `src/fixture.ts`: fixture clock, the calibrated and frozen values, workload cases, and the vendor intent.

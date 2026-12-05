@@ -38,10 +38,20 @@ Anvil and re-run the demo runner before using the interface.
 
 `VITE_RPC_URL` overrides the RPC endpoint in the manifest.
 
+## GPU Overflow replay
+
+`/?demo=gpu-overflow` is a separate, presenter-controlled replay of one completed GPU Overflow
+`npm run compare`. It reads the two run files the presenter loads in the browser and opens no chain
+connection. It needs no Anvil, manifest or demo runner. `npm run check:replay -- <spot.json> <standby.json>`
+runs the same input validation from the terminal. To generate and load the data, see
+[demo/gpu-overflow/README.md](../demo/gpu-overflow/README.md#replay-ui). The code is in `src/replay/`, and
+`src/main.jsx` picks the page from the query string.
+
 ## Layout
 
 ```text
 src/
+├── replay/         GpuOverflowReplay · evidence (input validation) · format   (/?demo=gpu-overflow only)
 ├── components/     StandbyStatePanel · CommitmentPanel · ActionPanel · ActionResult
 ├── hooks/          useStandbyState · useCommitment · useDemoActions   (React state only)
 └── lib/
