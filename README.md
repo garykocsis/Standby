@@ -20,6 +20,78 @@ authoritative.
 
 ---
 
+## Standby GPU Overflow
+
+GPU Overflow is a TypeScript reference application I built on top of Standby to
+show how agents can use execution capacity protected by a Uniswap v4 hook.
+The demo runs on local Anvil and reuses the existing Standby hook and
+ExerciseRouter without changes to the Solidity contracts. I chose an AI
+inference company as the example because it can secure funding capacity
+before it knows whether it will need extra GPUs.
+
+The company processes product images for online merchants and must deliver
+by 6:00 a.m. ET. Treasury secures the ability to buy exactly 10,000 MockUSDC
+from a shared Uniswap v4 pool. The hook protects that capacity while
+compatible swaps continue. At 7:10 p.m. ET, the operations agent decides
+whether extra GPUs are needed. If it requests funding, the treasury agent
+checks policy and exercises the commitment within its approved spending cap.
+
+**Demo:** [Standby GPU Overflow — Demo (3:38)](https://youtu.be/D62M_PxDm8s)
+
+### Result: Spot versus Standby
+
+Both runs face the same workload and the same attempted swaps.
+
+| | Spot | Standby |
+| --- | --- | --- |
+| MockUSDC received (10,000 requested) | 9,000 | **10,000**, within the 10,250 MockUSTB input cap |
+| Swap 2 | succeeds, draining depth | refused by the hook (`eth_call` simulation) |
+| Vendor payment | none: stops before payment | separate transfer, confirmed |
+| Dispatch | none | 0 until the matching credit arrives, then 1 |
+
+Evidence kinds: Standby Swap 2 refusal is an `eth_call` simulation. Exercise and transfer are local Anvil transactions
+with mock assets. Vendor credit and dispatch are simulated.
+
+### Code
+
+Pinned to merged commit [`6de639a`](https://github.com/garykocsis/Standby/commit/6de639ab07b621d4f2912553dde2f951157179fe) so line anchors stay stable.
+
+- Hook prospective backing check: [`StandbyHook.sol` L1723–L1730](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/src/StandbyHook.sol#L1723-L1730)
+- Router input cap: [`ExerciseRouter.sol` L335](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/src/ExerciseRouter.sol#L335)
+- Operations decision: [`run.ts` L359](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/run.ts#L359) → [`decideCheckpoint`](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/operations.ts#L96)
+- Treasury policy: [`run.ts` L374](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/run.ts#L374)
+- Exercise: [`run.ts` L581–L590](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/run.ts#L581-L590) and [L634](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/run.ts#L634)
+- Settlement: [`cli.ts` L106–L108](https://github.com/garykocsis/Standby/blob/6de639ab07b621d4f2912553dde2f951157179fe/demo/gpu-overflow/src/cli.ts#L106-L108)
+
+### Reproduce
+
+Prerequisites (Node `^22.18`, Foundry `1.3.5-stable`, submodules) are in the [CLI README](demo/gpu-overflow/README.md).
+
+```bash
+cd demo/gpu-overflow && npm ci && npm run compare   # writes runs/spot.json and runs/standby.json
+cd ../../frontend && npm ci && npm run dev          # open http://localhost:5173/?demo=gpu-overflow
+```
+
+Choose `spot.json` and `standby.json` together, from the same `compare` run. The replay reads only those files and opens
+no chain connection. The [CLI README](demo/gpu-overflow/README.md) covers the terminal walkthrough, recovery cases and
+quiet-night expiry. Governing documents:
+[project specification](docs/gpu-overflow/standby-gpu-overflow-project-spec-updated.md) and
+[frozen use case](docs/gpu-overflow/standby-gpu-overflow-use-case.md).
+
+### Continuity disclosure
+
+Standby was originally submitted to ETHGlobal's ETHOnline 2026. The pre-event state is the tag
+[`pre-agentic-markets-2026-12-02`](https://github.com/garykocsis/Standby/tree/pre-agentic-markets-2026-12-02)
+(commit `703386e008f996fd29c317877cf2fecf41468c0d`).
+
+- **Prior work:** the hook, `ExerciseRouter`, canonical demo, brand and initial scenario planning.
+- **Agentic Markets work:** the agent workflows, CLI comparison, settlement and recovery, quiet-night walkthrough and replay.
+
+Implementation history and AI-assisted attribution: [session prompts and logs](docs/prompts/gpu-overflow/) and
+[retrospectives](docs/prompts/retrospective/gpu-overflow-retrospectives/).
+
+---
+
 ## The problem
 
 An AMM pool tells you what you can execute *now*. It tells you nothing about what you will be able to
