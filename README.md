@@ -16,7 +16,7 @@ and without an external guarantor. The liquidity stays in the shared pool and st
 that a transition which would leave an admitted commitment insufficiently backed can no longer become
 authoritative.
 
-**Demo:** [Standby — Execution Capacity When You Need It (3:55)](https://www.loom.com/share/4a40fa663c9d425da94f9ee9726d0fb9)
+**Demo:** [Standby — Execution Capacity When You Need It (3:55)](https://youtu.be/uwXKVTjYB-8)
 
 ---
 
